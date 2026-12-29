@@ -1,19 +1,15 @@
-"""محلل الذهب XAU/USD بتنبيهات تلغرام.
-
-التثبيت:   pip install requests pandas
-المتغيرات: TD_API_KEY , TG_TOKEN , TG_CHAT_ID
-التشغيل:   python gold_bot.py              (مراقبة مستمرة)
-           python gold_bot.py --backtest   (تجربة على الماضي)
-"""
+"""محلل الذهب XAU/USD: إشارات سكالب (5 دقائق) وسوينغ (ساعة) على تلغرام."""
+import json
 import os
 import sys
-import time
 
 import pandas as pd
 import requests
 
-INTERVAL, MINUTES = "15min", 15
-SL_ATR, TP_ATR = 1.5, 3.0   # وقف الخسارة والهدف بمضاعفات ATR
+# الاسم، الفريم، دقائق الشمعة، وقف الخسارة والهدف بمضاعفات ATR
+MODES = [("سكالب ⚡", "5min", 5, 1.0, 1.5),
+         ("سوينغ 🌊", "1h", 60, 1.5, 3.0)]
+STATE = "state.json"
 
 
 def env(name):
@@ -23,10 +19,10 @@ def env(name):
     return value
 
 
-def fetch(size=500):
+def fetch(interval, minutes, size=500):
     r = requests.get(
         "https://api.twelvedata.com/time_series",
-        params={"symbol": "XAU/USD", "interval": INTERVAL, "outputsize": size,
+        params={"symbol": "XAU/USD", "interval": interval, "outputsize": size,
                 "timezone": "UTC", "apikey": env("TD_API_KEY")},
         timeout=20,
     )
@@ -39,7 +35,7 @@ def fetch(size=500):
     df[["open", "high", "low", "close"]] = df[["open", "high", "low", "close"]].astype(float)
     # نحلل الشموع المغلقة فقط
     now = pd.Timestamp.now(tz="UTC")
-    return df[df["datetime"] + pd.Timedelta(minutes=MINUTES) <= now].reset_index(drop=True)
+    return df[df["datetime"] + pd.Timedelta(minutes=minutes) <= now].reset_index(drop=True)
 
 
 def indicators(df):
@@ -61,20 +57,20 @@ def indicators(df):
     return df
 
 
-def signal(df, i):
+def signal(df, i, sl_atr, tp_atr):
     """شراء: اتجاه صاعد + تقاطع MACD لفوق + RSI مناسب. البيع عكسه."""
     row, prev = df.iloc[i], df.iloc[i - 1]
     up = row.close > row.ema200 and row.ema50 > row.ema200
     down = row.close < row.ema200 and row.ema50 < row.ema200
-    if up and prev["hist"] <= 0 < row["hist"] and 45 < row.rsi < 70:
+    if up and 45 < row.rsi < 70 and prev["hist"] <= 0 < row["hist"]:
         side, d = "BUY", 1
-    elif down and prev["hist"] >= 0 > row["hist"] and 30 < row.rsi < 55:
+    elif down and 30 < row.rsi < 55 and prev["hist"] >= 0 > row["hist"]:
         side, d = "SELL", -1
     else:
         return None
     return {"side": side, "dir": d, "price": row.close, "rsi": row.rsi,
-            "sl": row.close - d * SL_ATR * row.atr,
-            "tp": row.close + d * TP_ATR * row.atr, "time": row.datetime}
+            "sl": row.close - d * sl_atr * row.atr,
+            "tp": row.close + d * tp_atr * row.atr, "time": row.datetime}
 
 
 def send(text):
@@ -83,9 +79,9 @@ def send(text):
     r.raise_for_status()
 
 
-def message(s):
+def message(s, name, interval):
     title = "🟢 إشارة شراء" if s["side"] == "BUY" else "🔴 إشارة بيع"
-    return (f"{title} — الذهب ({INTERVAL})\n"
+    return (f"{title} — {name} — الذهب ({interval})\n"
             f"السعر: {s['price']:.2f}\n"
             f"وقف الخسارة: {s['sl']:.2f}\n"
             f"الهدف: {s['tp']:.2f}\n"
@@ -118,75 +114,66 @@ def reply_commands(df):
          f"الشمعة: {row.datetime:%Y-%m-%d %H:%M} UTC")
 
 
-def backtest():
-    df = indicators(fetch(5000))
-    results, i = [], 200
-    while i < len(df):
-        s = signal(df, i)
-        if s:
-            for j in range(i + 1, len(df)):
-                bar, d = df.iloc[j], s["dir"]
-                # لو انضرب الاثنين بنفس الشمعة نحسبها خسارة
-                if (bar.low <= s["sl"]) if d == 1 else (bar.high >= s["sl"]):
-                    results.append(-1.0)
-                elif (bar.high >= s["tp"]) if d == 1 else (bar.low <= s["tp"]):
-                    results.append(TP_ATR / SL_ATR)
-                else:
-                    continue
-                i = j
-                break
-        i += 1
-    if not results:
-        print("ما في صفقات مغلقة.")
-        return
-    wins = sum(x > 0 for x in results)
-    print(f"الصفقات: {len(results)} | الرابحة: {wins / len(results):.0%} | "
-          f"الصافي: {sum(results):+.1f}R (بدون سبريد وعمولة)")
+def report(spread=0.3):
+    """تجربة على آخر 5000 شمعة لكل نوع، مع خصم سبريد تقريبي."""
+    lines = ["📒 تقرير على الماضي"]
+    for name, interval, minutes, sl_atr, tp_atr in MODES:
+        df = indicators(fetch(interval, minutes, 5000))
+        results, i = [], 200
+        while i < len(df):
+            s = signal(df, i, sl_atr, tp_atr)
+            if s:
+                d, risk = s["dir"], abs(s["price"] - s["sl"])
+                for j in range(i + 1, len(df)):
+                    bar = df.iloc[j]
+                    # لو انضرب الوقف والهدف بنفس الشمعة نحسبها خسارة
+                    if (bar.low <= s["sl"]) if d == 1 else (bar.high >= s["sl"]):
+                        r = -1.0
+                    elif (bar.high >= s["tp"]) if d == 1 else (bar.low <= s["tp"]):
+                        r = tp_atr / sl_atr
+                    else:
+                        continue
+                    results.append(r - spread / risk)
+                    i = j
+                    break
+            i += 1
+        lines.append(f"\n{name} (من {df.iloc[0].datetime:%Y-%m-%d})")
+        if results:
+            wins = sum(x > 0 for x in results)
+            lines.append(f"الصفقات: {len(results)}\nالرابحة: {wins / len(results):.0%}\n"
+                         f"الصافي: {sum(results):+.1f}R")
+        else:
+            lines.append("ما في صفقات مغلقة")
+    lines.append("\nR = مقدار المخاطرة بالصفقة. الماضي ما بيضمن المستقبل.")
+    send("\n".join(lines))
 
 
 def once():
-    """فحص واحد لآخر شمعة مغلقة (للتشغيل المجدول)."""
-    df = indicators(fetch())
-    s = signal(df, len(df) - 1)
-    age = pd.Timestamp.now(tz="UTC") - df.iloc[-1].datetime
-    if s and age < pd.Timedelta(minutes=3 * MINUTES):
-        send(message(s))
-    print(f"{df.iloc[-1].close:.2f} | {s['side'] if s else 'لا إشارة'}")
+    """فحص السكالب والسوينغ، بدون تكرار نفس الإشارة."""
     try:
-        reply_commands(df)
+        with open(STATE) as f:
+            sent = json.load(f)
+    except (OSError, ValueError):
+        sent = {}
+    for name, interval, minutes, sl, tp in MODES:
+        df = indicators(fetch(interval, minutes))
+        s = signal(df, len(df) - 1, sl, tp)
+        candle = df.iloc[-1].datetime
+        fresh = pd.Timestamp.now(tz="UTC") - candle < pd.Timedelta(minutes=minutes + 20)
+        if s and fresh and sent.get(interval) != str(candle):
+            send(message(s, name, interval))
+            sent[interval] = str(candle)
+        print(f"{interval} | {df.iloc[-1].close:.2f} | {s['side'] if s else 'لا إشارة'}")
+    with open(STATE, "w") as f:
+        json.dump(sent, f)
+    try:
+        reply_commands(df)   # /price على فريم الساعة
     except requests.RequestException as e:
         print("خطأ بقراءة الأوامر:", type(e).__name__)
 
 
-def run():
-    send("✅ محلل الذهب اشتغل")
-    last = None
-    while True:
-        try:
-            df = indicators(fetch())
-            candle = df.iloc[-1].datetime
-            if candle != last:
-                age = pd.Timestamp.now(tz="UTC") - candle
-                s = signal(df, len(df) - 1)
-                # نتجاهل الشموع القديمة (مثلاً وقت إغلاق السوق)
-                if s and age < pd.Timedelta(minutes=2 * MINUTES):
-                    send(message(s))
-                last = candle
-                print(f"{candle:%H:%M} UTC | {df.iloc[-1].close:.2f} | "
-                      f"{s['side'] if s else 'لا إشارة'}")
-        except Exception as e:
-            # ما نطبع الرابط لأنه فيه المفاتيح
-            print("خطأ:", type(e).__name__ if isinstance(e, requests.RequestException) else e)
-        time.sleep(180)   # حوالي 480 طلب باليوم، ضمن الحد المجاني
-
-
 if __name__ == "__main__":
     if "--test" in sys.argv:
-        send("✅ محلل الذهب اشتغل")
-        once()
-    elif "--once" in sys.argv:
-        once()
-    elif "--backtest" in sys.argv:
-        backtest()
-    else:
-        run()
+        send("✅ محلل الذهب اشتغل (سكالب + سوينغ)")
+        report()
+    once()
