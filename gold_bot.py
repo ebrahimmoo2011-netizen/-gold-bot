@@ -93,6 +93,31 @@ def message(s):
             f"الشمعة: {s['time']:%Y-%m-%d %H:%M} UTC")
 
 
+def reply_commands(df):
+    """يرد على /price إذا انبعت من صاحب البوت فقط."""
+    url = f"https://api.telegram.org/bot{env('TG_TOKEN')}/getUpdates"
+    updates = requests.get(url, timeout=20).json().get("result", [])
+    if not updates:
+        return
+    # نعلّم الرسائل إنها انقرأت عشان ما نرد مرتين
+    requests.get(url, params={"offset": updates[-1]["update_id"] + 1}, timeout=20)
+    asked = any(
+        str(u.get("message", {}).get("chat", {}).get("id")) == env("TG_CHAT_ID").strip()
+        and u["message"].get("text", "").strip().lower().startswith("/price")
+        for u in updates)
+    if not asked:
+        return
+    row = df.iloc[-1]
+    if row.close > row.ema200 and row.ema50 > row.ema200:
+        trend = "صاعد ⬆️"
+    elif row.close < row.ema200 and row.ema50 < row.ema200:
+        trend = "هابط ⬇️"
+    else:
+        trend = "مش واضح ↔️"
+    send(f"💰 الذهب: {row.close:.2f}\nالاتجاه: {trend}\nRSI: {row.rsi:.0f}\n"
+         f"الشمعة: {row.datetime:%Y-%m-%d %H:%M} UTC")
+
+
 def backtest():
     df = indicators(fetch(5000))
     results, i = [], 200
@@ -127,6 +152,10 @@ def once():
     if s and age < pd.Timedelta(minutes=3 * MINUTES):
         send(message(s))
     print(f"{df.iloc[-1].close:.2f} | {s['side'] if s else 'لا إشارة'}")
+    try:
+        reply_commands(df)
+    except requests.RequestException as e:
+        print("خطأ بقراءة الأوامر:", type(e).__name__)
 
 
 def run():
